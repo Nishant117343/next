@@ -1,0 +1,98 @@
+//@version=5
+strategy("ETH 15m — Start Entry + Momentum/ATR Scaling + Sharpe",
+     overlay=true,
+     pyramiding=100,
+     initial_capital=1000,                      // Your requested initial capital
+     commission_type=strategy.commission.percent,
+                           // 0.05% assumed; adjust to your venue
+     process_orders_on_close=true)
+
+//===================== Inputs =====================
+windowDays       = input.float(7, "Backtest Window (days)", minval=1)
+atrLen           = input.int(14, "ATR Length")
+atrHighPct       = input.float(0.020, "ATR 'Too High' threshold (ATR/Close)", step=0.001,
+                               tooltip="If ATR/Close > this and bias is up → add 50%")
+atrLowPct        = input.float(0.005, "ATR 'Too Low' threshold (ATR/Close)",  step=0.0005,
+                               tooltip="If ATR/Close < this and bias is down → cut 60%")
+rsiLen           = input.int(14, "RSI Length")
+initialEntryUSD  = input.float(10000, "Initial entry USD at start of window", step=50)
+minOrderUSD      = input.float(10, "Min order USD to send", step=1)
+riskFreeAnnual   = input.float(0.03, "Risk-free rate (annual, for Sharpe)", step=0.005)
+sharpeLookback   = input.int(480, "Sharpe lookback (bars)", minval=30, tooltip="480 bars ≈ 5 days on 15m")
+showLabels       = input.bool(true, "Show info label")
+
+//===================== Time window: last N days only =====================
+windowStart = timenow - windowDays * 24 * 60 * 60 * 1000
+inWindow    = time >= windowStart
+firstWindowBar = inWindow and (na(inWindow[1]) or not inWindow[1])
+
+//===================== Core indicators =====================
+ema9   = ta.ema(close, 9)
+ema21  = ta.ema(close, 21)
+rsi    = ta.rsi(close, rsiLen)
+atr    = ta.atr(atrLen)
+atrPct = atr / close
+
+//===================== 6H Pivot (previous closed 6H bar) =====================
+sym  = syminfo.tickerid
+h6s  = request.security(sym, "360", high)
+l6s  = request.security(sym, "360", low)
+c6s  = request.security(sym, "360", close)
+h6   = h6s[1]
+l6   = l6s[1]
+c6   = c6s[1]
+pp6  = (h6 + l6 + c6) / 3.0
+
+//===================== Events (one-shot triggers) =====================
+bullCross   = ta.crossover(ema9,  ema21)
+bearCross   = ta.crossunder(ema9, ema21)
+rsiUpEvt    = ta.crossunder(rsi, 30)            // oversold → upward event
+rsiDownEvt  = ta.crossover(rsi, 70)             // overbought → downward event
+ppUpEvt     = ta.crossover(close, pp6)
+ppDownEvt   = ta.crossunder(close, pp6)
+
+upEvent     = bullCross or rsiUpEvt or ppUpEvt
+downEvent   = bearCross or rsiDownEvt or ppDownEvt
+
+// Bias (state) used by ATR rules
+upBias      = ema9 > ema21 or close > pp6 or rsi < 50
+downBias    = ema9 < ema21 or close < pp6 or rsi > 50
+
+// ATR threshold crossings gated by bias
+atrHighEvt  = ta.crossover(atrPct, atrHighPct) and upBias
+atrLowEvt   = ta.crossunder(atrPct, atrLowPct) and downBias
+
+//===================== Position helpers =====================
+posSize  = strategy.position_size
+posAbs   = math.abs(posSize)
+posValue = posAbs * close
+
+//===================== Initial entry: at the start of window ONLY =====================
+var bool didInitialEntry = false
+if inWindow and firstWindowBar and not didInitialEntry
+    if initialEntryUSD >= minOrderUSD
+        strategy.entry(id="Long", direction=strategy.long, qty=initialEntryUSD / close, comment="Start-of-Window Init")
+        didInitialEntry := true
+
+//===================== Scaling & de-scaling rules =====================
+if inWindow and posSize > 0
+    // Defensive first: downward event → withdraw 45% (clamped so we never flip)
+    if downEvent
+        reduceQty = math.min(posAbs * 0.35, posAbs)
+        if reduceQty > 0
+            strategy.order(id="ReduceDown-" + str.tostring(bar_index),
+                           direction=strategy.short,
+                           qty=reduceQty,
+                           comment="-45% on down-event")
+    // Offensive: upward event → add 30%
+    else if upEvent
+        addUSD = posValue * 0.60
+        if addUSD >= minOrderUSD
+            strategy.order(id="AddUp-" + str.tostring(bar_index),
+                           direction=strategy.long,
+                           qty=addUSD / close,
+                           comment="+60% on up-event")
+
+    // ATR overrides (can stack with above on the same bar)
+    if atrLowEvt
+        reduceQty2 = math.min(posAbs * 0.30, posAbs)
